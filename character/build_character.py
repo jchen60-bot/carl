@@ -31,20 +31,22 @@ pi = math.pi
 # --------------------------------------------------------------------------
 class Geo:
     def __init__(self):
-        self.v, self.f, self.mi = [], [], []
+        self.v, self.f, self.mi, self.uv = [], [], [], []
 
-    def add(self, vf, mat=0):
+    def add(self, vf, mat=0, fuv=None):
         verts, faces = vf
         off = len(self.v)
         self.v += [tuple(p) for p in verts]
         self.f += [tuple(i + off for i in f) for f in faces]
         self.mi += [mat] * len(faces)
+        self.uv += fuv if fuv is not None else [[(0.0, 0.0)] * len(f) for f in faces]
 
     def mirrored(self):
         g = Geo()
         g.v = [(-x, y, z) for x, y, z in self.v]
         g.f = [tuple(reversed(f)) for f in self.f]
         g.mi = list(self.mi)
+        g.uv = [list(reversed(u)) for u in self.uv]
         return g
 
     def merge(self, other):
@@ -52,6 +54,7 @@ class Geo:
         self.v += other.v
         self.f += [tuple(i + off for i in f) for f in other.f]
         self.mi += other.mi
+        self.uv += other.uv
 
     def to_obj(self, name, mats, coll, smooth=True, fix_normals=True):
         me = bpy.data.meshes.new(name)
@@ -60,6 +63,9 @@ class Geo:
         for m in mats:
             me.materials.append(m)
         me.polygons.foreach_set("material_index", self.mi)
+        uvl = me.uv_layers.new(name="UVMap")
+        flat = [c for face in self.uv for uv in face for c in uv]
+        uvl.data.foreach_set("uv", flat)
         if fix_normals:
             bm = bmesh.new()
             bm.from_mesh(me)
@@ -74,15 +80,32 @@ class Geo:
         return ob
 
 
+def loft_fuv(n, seg, cap=True, u_scale=1.0, v_scale=1.0):
+    """Per-face UVs matching loft(): u runs around the tube, v along it."""
+    out = []
+    for i in range(n - 1):
+        v0, v1 = v_scale * i / (n - 1), v_scale * (i + 1) / (n - 1)
+        for k in range(seg):
+            u0, u1 = u_scale * k / seg, u_scale * (k + 1) / seg
+            out.append([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+    if cap:
+        out.append([(0.0, 0.0)] * seg)
+        out.append([(0.0, v_scale)] * seg)
+    return out
+
+
 def loft(path, radii, seg=16, wdir=(1, 0, 0), cap=True):
     """Tube through `path`; radii = r or (r_width, r_thick) per point.
     r_width is measured along `wdir` (made perpendicular to the path)."""
-    wdir = Vector(wdir)
+    wlist = [Vector(w) for w in wdir] if isinstance(wdir, list) else None
+    wdir = Vector((1, 0, 0)) if wlist else Vector(wdir)
     n = len(path)
     path = [Vector(p) for p in path]
     verts, faces, prev = [], [], None
     for i, p in enumerate(path):
         t = (path[min(i + 1, n - 1)] - path[max(i - 1, 0)]).normalized()
+        if wlist:
+            wdir = wlist[i]
         w = wdir - t * wdir.dot(t)
         if w.length < 1e-4:
             w = prev.copy() if prev else t.orthogonal()
@@ -137,6 +160,10 @@ def sphere(c, r, seg=14, rings=8):
     return ellipsoid(c, (r, r, r), seg, rings)
 
 
+def deg(d):
+    return d * pi / 180
+
+
 def lerp(a, b, t):
     return a + (b - a) * t
 
@@ -177,7 +204,15 @@ def tube(points, r, seg=8, n=None, wdir=None):
 # --------------------------------------------------------------------------
 # materials
 # --------------------------------------------------------------------------
-def make_mat(name, color, alpha=1.0, emit=0.0, emit_color=None, rough=0.7, rim_alpha=None):
+def lin(c):
+    return tuple(x ** 2.2 for x in c)
+
+
+def make_mat(name, color, alpha=1.0, emit=0.0, emit_color=None, rough=0.7, rim_alpha=None, mask_attr=None,
+             base=None, rim_color=None):
+    """`color` is the on-screen (sRGB) colour; most of it comes from emission so the look stays flat."""
+    color = lin(color)
+    emit_color = lin(emit_color) if emit_color else None
     m = bpy.data.materials.new(name)
     try:
         m.use_nodes = True
@@ -189,7 +224,7 @@ def make_mat(name, color, alpha=1.0, emit=0.0, emit_color=None, rough=0.7, rim_a
     out.location = (400, 0)
     b = nt.nodes.new("ShaderNodeBsdfPrincipled")
     nt.links.new(b.outputs["BSDF"], out.inputs["Surface"])
-    rgba = (*color, 1.0)
+    rgba = (*(base if base is not None else color), 1.0)
     b.inputs["Base Color"].default_value = rgba
     b.inputs["Roughness"].default_value = rough
     b.inputs["Alpha"].default_value = alpha
@@ -208,7 +243,28 @@ def make_mat(name, color, alpha=1.0, emit=0.0, emit_color=None, rough=0.7, rim_a
         mr.inputs["To Min"].default_value = alpha
         mr.inputs["To Max"].default_value = rim_alpha
         nt.links.new(lw.outputs["Facing"], mr.inputs["Value"])
-        nt.links.new(mr.outputs["Result"], b.inputs["Alpha"])
+        if rim_color is not None:
+            mc = nt.nodes.new("ShaderNodeMix")
+            mc.data_type = "RGBA"
+            mc.location = (-250, 200)
+            mc.inputs["A"].default_value = (*color, 1.0)
+            mc.inputs["B"].default_value = (*lin(rim_color), 1.0)
+            nt.links.new(lw.outputs["Facing"], mc.inputs["Factor"])
+            nt.links.new(mc.outputs["Result"], b.inputs["Base Color"])
+            nt.links.new(mc.outputs["Result"], b.inputs["Emission Color"])
+        if mask_attr:
+            # vertex mask (head) forces full opacity so the face is solid
+            at = nt.nodes.new("ShaderNodeAttribute")
+            at.location = (-500, -450)
+            at.attribute_name = mask_attr
+            mx = nt.nodes.new("ShaderNodeMath")
+            mx.operation = "MAXIMUM"
+            mx.location = (-50, -250)
+            nt.links.new(mr.outputs["Result"], mx.inputs[0])
+            nt.links.new(at.outputs["Fac"], mx.inputs[1])
+            nt.links.new(mx.outputs[0], b.inputs["Alpha"])
+        else:
+            nt.links.new(mr.outputs["Result"], b.inputs["Alpha"])
     m.diffuse_color = (*color, alpha if rim_alpha is None else 0.5)
     if alpha < 1.0 or rim_alpha is not None:
         for attr, val in (("surface_render_method", "BLENDED"), ("blend_method", "BLEND")):
@@ -227,65 +283,177 @@ scene = bpy.context.scene
 coll = bpy.data.collections.new("SpiritGirl")
 scene.collection.children.link(coll)
 
-M_BODY = make_mat("Body_Glass", (0.93, 0.70, 0.90), alpha=0.16, rim_alpha=0.72, emit=0.25, rough=0.35)
-M_BONE = make_mat("Bone_Glow", (1.0, 0.90, 0.66), emit=1.25, emit_color=(1.0, 0.86, 0.58))
-M_ORB = make_mat("Heart_Orb", (1.0, 0.95, 0.75), emit=4.0, emit_color=(1.0, 0.93, 0.70))
-M_HAIR_D = make_mat("Hair_Dark", (0.25, 0.13, 0.19), alpha=0.92, emit=0.25)
-M_HAIR_M = make_mat("Hair_Mauve", (0.40, 0.23, 0.32), alpha=0.82, emit=0.3)
-M_HAIR_L = make_mat("Hair_Lilac", (0.58, 0.42, 0.58), alpha=0.5, emit=0.35)
-M_LASH = make_mat("Face_Lash", (0.24, 0.11, 0.18), emit=0.2)
-M_LIP = make_mat("Face_Lip", (0.80, 0.36, 0.48), emit=0.3)
-M_BLUSH = make_mat("Face_Blush", (0.98, 0.55, 0.70), alpha=0.35, emit=0.3)
-M_SPARK = make_mat("Face_Sparkle", (1.0, 1.0, 1.0), emit=3.0)
+M_BODY = make_mat("Body_Glass", (0.94, 0.82, 0.92), alpha=0.45, rim_alpha=0.92, emit=0.52, rough=0.4,
+                  mask_attr="HeadMask", rim_color=(0.82, 0.67, 0.88))
+M_BONE = make_mat("Bone_Glow", (1.0, 0.92, 0.70), emit=1.25, base=(0, 0, 0))
+M_ORB = make_mat("Heart_Orb", (1.0, 0.96, 0.82), emit=2.2, base=(0, 0, 0))
+_nt = M_ORB.node_tree                      # soft ball of light: solid core, edge fades out
+_b = _nt.nodes["Principled BSDF"]
+_lw = _nt.nodes.new("ShaderNodeLayerWeight")
+_lw.inputs["Blend"].default_value = 0.5
+_mr = _nt.nodes.new("ShaderNodeMapRange")
+_mr.inputs["From Min"].default_value = 0.15
+_mr.inputs["From Max"].default_value = 0.85
+_mr.inputs["To Min"].default_value = 1.0
+_mr.inputs["To Max"].default_value = 0.0
+_nt.links.new(_lw.outputs["Facing"], _mr.inputs["Value"])
+_nt.links.new(_mr.outputs["Result"], _b.inputs["Alpha"])
+for _attr, _val in (("surface_render_method", "BLENDED"), ("blend_method", "BLEND")):
+    try:
+        setattr(M_ORB, _attr, _val)
+    except Exception:
+        pass
+
+
+def make_hair_mat(name, root, tip, edge, alpha, edge_alpha, emit=0.5):
+    """Painted-hair look: root-to-tip gradient, fine strand streaks, lighter see-through edges."""
+    m = bpy.data.materials.new(name)
+    try:
+        m.use_nodes = True
+    except Exception:
+        pass
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+    out = N("ShaderNodeOutputMaterial")
+    b = N("ShaderNodeBsdfPrincipled")
+    L(b.outputs["BSDF"], out.inputs["Surface"])
+    b.inputs["Roughness"].default_value = 0.8
+    if "Specular IOR Level" in b.inputs:
+        b.inputs["Specular IOR Level"].default_value = 0.05
+    b.inputs["Emission Strength"].default_value = emit
+    # gradient by height (object space): dark at the crown, lighter toward the ends
+    tc = N("ShaderNodeTexCoord")
+    sep = N("ShaderNodeSeparateXYZ")
+    L(tc.outputs["Object"], sep.inputs[0])
+    grad = N("ShaderNodeMapRange")
+    grad.interpolation_type = "SMOOTHSTEP"
+    grad.inputs["From Min"].default_value = 1.55
+    grad.inputs["From Max"].default_value = 0.78
+    L(sep.outputs["Z"], grad.inputs["Value"])
+    col = N("ShaderNodeMix")
+    col.data_type = "RGBA"
+    col.inputs["A"].default_value = (*lin(root), 1)
+    col.inputs["B"].default_value = (*lin(tip), 1)
+    L(grad.outputs["Result"], col.inputs["Factor"])
+    # strand streaks running along the lock (u = around the lock, v = along it)
+    uv = N("ShaderNodeUVMap")
+    uv.uv_map = "UVMap"
+    mp = N("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (7.0, 0.35, 1.0)
+    L(uv.outputs["UV"], mp.inputs["Vector"])
+    nz = N("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 1.0
+    nz.inputs["Detail"].default_value = 3.0
+    L(mp.outputs["Vector"], nz.inputs["Vector"])
+    st = N("ShaderNodeMapRange")
+    st.inputs["From Min"].default_value = 0.30
+    st.inputs["From Max"].default_value = 0.70
+    st.inputs["To Min"].default_value = 0.72
+    st.inputs["To Max"].default_value = 1.24
+    L(nz.outputs["Fac"], st.inputs["Value"])
+    mul = N("ShaderNodeVectorMath")
+    mul.operation = "SCALE"
+    L(col.outputs["Result"], mul.inputs[0])
+    L(st.outputs["Result"], mul.inputs["Scale"])
+    # edges: lighter and more transparent
+    lw = N("ShaderNodeLayerWeight")
+    lw.inputs["Blend"].default_value = 0.45
+    ec = N("ShaderNodeMix")
+    ec.data_type = "RGBA"
+    ec.inputs["B"].default_value = (*lin(edge), 1)
+    L(mul.outputs["Vector"], ec.inputs["A"])
+    ef = N("ShaderNodeMath")
+    ef.operation = "MULTIPLY"
+    ef.inputs[1].default_value = 0.75
+    L(lw.outputs["Facing"], ef.inputs[0])
+    L(ef.outputs[0], ec.inputs["Factor"])
+    L(ec.outputs["Result"], b.inputs["Base Color"])
+    L(ec.outputs["Result"], b.inputs["Emission Color"])
+    al = N("ShaderNodeMapRange")
+    al.inputs["To Min"].default_value = alpha
+    al.inputs["To Max"].default_value = edge_alpha
+    L(lw.outputs["Facing"], al.inputs["Value"])
+    L(al.outputs["Result"], b.inputs["Alpha"])
+    m.diffuse_color = (*lin(root), 1.0)
+    for attr, val in (("surface_render_method", "BLENDED"), ("blend_method", "BLEND")):
+        try:
+            setattr(m, attr, val)
+        except Exception:
+            pass
+    return m
+
+
+M_HAIR_D = make_hair_mat("Hair_Dark", (0.34, 0.21, 0.27), (0.46, 0.31, 0.42), (0.58, 0.44, 0.56), 0.92, 0.60)
+M_HAIR_M = make_hair_mat("Hair_Mauve", (0.42, 0.27, 0.34), (0.56, 0.40, 0.52), (0.70, 0.56, 0.68), 0.84, 0.38)
+M_HAIR_L = make_hair_mat("Hair_Lilac", (0.56, 0.41, 0.52), (0.70, 0.58, 0.72), (0.82, 0.72, 0.84), 0.44, 0.12)
+M_LASH = make_mat("Face_Lash", (0.33, 0.18, 0.28), emit=0.9)
+M_LIP = make_mat("Face_Lip", (0.52, 0.28, 0.40), emit=0.9)
+M_BLUSH = make_mat("Face_Blush", (0.98, 0.62, 0.78), alpha=0.13, emit=0.9)
+M_SPARK = make_mat("Face_Sparkle", (1.0, 0.98, 0.88), emit=2.2, base=(0, 0, 0))
+M_BROW = make_mat("Face_Brow", (0.66, 0.50, 0.63), alpha=0.8, emit=0.9)
 
 # --------------------------------------------------------------------------
 # BODY  (closed overlapping parts -> voxel remesh union -> smooth)
+# Measurements taken from ref/spirit_turnaround_v1.png (1 px = 2 mm).
 # --------------------------------------------------------------------------
+HEAD_OPACITY = 0.84   # 1.0 = solid face, lower lets the hair behind show through a little
 body = Geo()
 
 torso = [  # z, rx, ry, y-centre
-    (0.800, 0.060, 0.050, 0.000), (0.840, 0.098, 0.062, 0.005), (0.890, 0.107, 0.068, 0.008),
-    (0.950, 0.088, 0.058, 0.004), (1.010, 0.056, 0.045, 0.000), (1.070, 0.066, 0.052, -0.004),
-    (1.130, 0.080, 0.062, -0.010), (1.180, 0.086, 0.066, -0.012), (1.220, 0.088, 0.058, -0.006),
-    (1.245, 0.070, 0.045, 0.000), (1.265, 0.035, 0.030, 0.000),
+    (0.805, 0.070, 0.055, 0.004), (0.850, 0.120, 0.070, 0.008), (0.900, 0.126, 0.074, 0.010),
+    (0.950, 0.105, 0.064, 0.006), (1.006, 0.069, 0.050, 0.000), (1.060, 0.076, 0.056, -0.004),
+    (1.100, 0.084, 0.062, -0.008), (1.140, 0.100, 0.068, -0.011), (1.180, 0.106, 0.068, -0.011),
+    (1.220, 0.106, 0.060, -0.006), (1.250, 0.082, 0.046, -0.001), (1.270, 0.040, 0.030, 0.000),
 ]
-body.add(loft([(0, y, z) for z, _, _, y in torso], [(rx, ry) for _, rx, ry, _ in torso], seg=32))
-body.add(loft([(0, 0.0, 1.235), (0, -0.002, 1.29), (0, -0.005, 1.345)], [0.025, 0.022, 0.023], seg=16))
-# head: skull + cheeks + chin + nose
-body.add(ellipsoid((0, -0.005, 1.455), (0.097, 0.108, 0.132), 32, 20))
-body.add(ellipsoid((0, -0.022, 1.402), (0.093, 0.086, 0.076), 32, 16))
-body.add(sphere((0, -0.062, 1.347), 0.030, 16, 10))
-body.add(sphere((0, -0.110, 1.408), 0.009, 10, 6))
+body.add(loft([(0, y, z) for z, _, _, y in torso], [(rx, ry) for _, rx, ry, _ in torso], seg=36))
+body.add(loft([(0, 0.0, 1.235), (0, -0.004, 1.30), (0, -0.012, 1.395)], [0.025, 0.021, 0.022], seg=16))
+# head: big round skull + full cheeks + soft chin + tiny nose
+HEAD_C = Vector((0, -0.022, 1.487))
+body.add(ellipsoid(HEAD_C, (0.100, 0.108, 0.118), 36, 22))
+body.add(ellipsoid((0, -0.035, 1.435), (0.101, 0.090, 0.070), 36, 18))
+body.add(sphere((0, -0.072, 1.386), 0.028, 16, 10))
+body.add(sphere((0, -0.123, 1.416), 0.008, 10, 6))
 
 side = Geo()  # right side (+X), mirrored afterwards
-side.add(sphere((0.118, 0, 1.222), 0.032, 16, 10))
+SH = Vector((0.112, 0, 1.228))
+side.add(sphere(SH, 0.032, 16, 10))
+side.add(ellipsoid((0.100, -0.012, 1.432), (0.010, 0.016, 0.024), 12, 8))  # ear
 leg = [  # x, y, z, rx, ry
-    (0.055, 0.008, 0.860, 0.054, 0.058), (0.056, 0.004, 0.780, 0.054, 0.058),
-    (0.052, 0.000, 0.660, 0.045, 0.048), (0.047, -0.002, 0.540, 0.035, 0.037),
-    (0.045, -0.004, 0.490, 0.032, 0.034), (0.044, 0.000, 0.440, 0.031, 0.034),
-    (0.044, 0.008, 0.370, 0.034, 0.038), (0.042, 0.008, 0.280, 0.026, 0.028),
-    (0.040, 0.006, 0.200, 0.019, 0.021), (0.040, -0.004, 0.150, 0.024, 0.025),
-    (0.040, -0.020, 0.090, 0.028, 0.019), (0.040, -0.035, 0.040, 0.027, 0.014),
-    (0.040, -0.045, 0.006, 0.020, 0.009),
+    (0.062, 0.008, 0.870, 0.060, 0.064), (0.061, 0.004, 0.800, 0.060, 0.064),
+    (0.049, 0.000, 0.700, 0.049, 0.054), (0.042, -0.002, 0.610, 0.039, 0.042),
+    (0.037, -0.004, 0.550, 0.034, 0.036), (0.040, 0.000, 0.500, 0.036, 0.037),
+    (0.049, 0.010, 0.425, 0.046, 0.046), (0.046, 0.010, 0.330, 0.038, 0.038),
+    (0.034, 0.008, 0.240, 0.027, 0.028), (0.027, 0.006, 0.165, 0.023, 0.024),
+    (0.027, -0.004, 0.125, 0.025, 0.026), (0.027, -0.018, 0.080, 0.027, 0.020),
+    (0.027, -0.030, 0.035, 0.026, 0.015), (0.027, -0.038, 0.006, 0.020, 0.010),
 ]
 side.add(loft([p[:3] for p in leg], [(p[3], p[4]) for p in leg], seg=24))
-side.add(sphere((0.040, 0.020, 0.185), 0.020, 12, 8))  # heel
-ARM = [(0.118, 0, 1.222), (0.150, 0, 1.160), (0.236, 0.0, 0.990), (0.280, -0.005, 0.910), (0.332, -0.010, 0.814)]
-side.add(loft(ARM, [0.030, 0.028, 0.023, 0.022, 0.015], seg=20, wdir=(0, 1, 0)))
+side.add(sphere((0.027, 0.020, 0.150), 0.021, 12, 8))  # heel
+EL, WR = Vector((0.240, 0.0, 1.000)), Vector((0.334, -0.010, 0.826))
+ARM = [SH, (0.146, 0, 1.166), EL, (0.286, -0.005, 0.915), WR]
+side.add(loft(ARM, [0.031, 0.030, 0.026, 0.024, 0.017], seg=20, wdir=(0, 1, 0)))
 ARM_DIR = Vector((0.677, 0, -0.736))
-# palm (flat: wide along Y, thin in the arm plane)
-side.add(loft([(0.332, -0.010, 0.814), (0.352, -0.012, 0.785), (0.372, -0.014, 0.757)],
-              [(0.016, 0.014), (0.029, 0.012), (0.031, 0.011)], seg=16, wdir=(0, 1, 0)))
-FINGERS = [(-0.024, 0.052), (-0.008, 0.062), (0.008, 0.058), (0.024, 0.044)]  # y offset, length
-KNUCKLE = Vector((0.372, -0.014, 0.757))
-for dy, ln in FINGERS:
-    a = KNUCKLE + Vector((0, dy, 0)) - ARM_DIR * 0.006
-    d = (ARM_DIR + Vector((0, dy * 6.0, 0))).normalized()
-    side.add(loft([a, a + d * ln * 0.5, a + d * ln], [0.0072, 0.0066, 0.0050], seg=10, wdir=(0, 1, 0)))
-THUMB_A = Vector((0.346, -0.034, 0.797))
-THUMB_D = Vector((0.45, -0.55, -0.70)).normalized()
-side.add(loft([THUMB_A, THUMB_A + THUMB_D * 0.022, THUMB_A + THUMB_D * 0.044], [0.0085, 0.0078, 0.0058], seg=10,
-              wdir=(0, 0, 1)))
+PERP = Vector((0.736, 0, 0.677))          # across the hand, pointing away from the body
+KNUCKLE = WR + ARM_DIR * 0.050
+side.add(loft([WR, WR + ARM_DIR * 0.026 - PERP * 0.002, KNUCKLE],
+              [(0.0170, 0.0150), (0.0235, 0.0110), (0.0245, 0.0090)], seg=16, wdir=tuple(PERP)))
+FINGERS = [(-0.0170, 0.042, -11), (-0.0057, 0.048, -3.5), (0.0057, 0.044, 4), (0.0170, 0.034, 12)]  # offset, length, fan
+
+
+def finger_dir(a_deg):
+    return (ARM_DIR * math.cos(deg(a_deg)) + PERP * math.sin(deg(a_deg))).normalized()
+
+
+for o, ln, fan_a in FINGERS:
+    a = KNUCKLE + PERP * o - ARM_DIR * 0.006
+    d = finger_dir(fan_a)
+    side.add(loft([a, a + d * ln * 0.5, a + d * ln * 0.85, a + d * ln], [0.0070, 0.0064, 0.0054, 0.0036], seg=10,
+                  wdir=tuple(PERP)))
+THUMB_A = WR + ARM_DIR * 0.014 - PERP * 0.016
+THUMB_D = (ARM_DIR * 0.74 - PERP * 0.67).normalized()
+side.add(loft([THUMB_A, THUMB_A + THUMB_D * 0.018, THUMB_A + THUMB_D * 0.032, THUMB_A + THUMB_D * 0.038],
+              [0.0082, 0.0074, 0.0060, 0.0040], seg=10, wdir=tuple(PERP)))
 body.merge(side)
 body.merge(side.mirrored())
 
@@ -296,7 +464,7 @@ rm.voxel_size = 0.0035
 rm.use_smooth_shade = True
 sm = raw.modifiers.new("Smooth", "SMOOTH")
 sm.factor = 0.5
-sm.iterations = 12
+sm.iterations = 8
 bpy.context.view_layer.update()
 dg = bpy.context.evaluated_depsgraph_get()
 body_me = bpy.data.meshes.new_from_object(raw.evaluated_get(dg))
@@ -305,6 +473,11 @@ bpy.data.objects.remove(raw)
 body_me.polygons.foreach_set("use_smooth", [True] * len(body_me.polygons))
 if not body_me.materials:
     body_me.materials.append(M_BODY)
+mask = body_me.color_attributes.new("HeadMask", "FLOAT_COLOR", "POINT")
+for i, v in enumerate(body_me.vertices):
+    k = min(1.0, max(0.0, (v.co.z - 1.335) / 0.05))
+    k = k * k * (3 - 2 * k) * HEAD_OPACITY
+    mask.data[i].color = (k, k, k, 1.0)
 BODY = bpy.data.objects.new("Body", body_me)
 coll.objects.link(BODY)
 print("body faces:", len(body_me.polygons))
@@ -316,193 +489,260 @@ sk = Geo()
 
 
 def spine_y(z):
-    keys = [(0.92, 0.030), (1.01, 0.020), (1.13, 0.024), (1.20, 0.022), (1.27, 0.006), (1.34, 0.0)]
+    keys = [(0.92, 0.032), (1.01, 0.020), (1.13, 0.024), (1.20, 0.022), (1.27, 0.006), (1.38, -0.011)]
     for (z0, y0), (z1, y1) in zip(keys, keys[1:]):
         if z <= z1:
             return lerp(y0, y1, max(0.0, (z - z0) / (z1 - z0)))
     return keys[-1][1]
 
 
-z = 0.945
-while z < 1.335:
-    neck = z > 1.245
-    r = 0.0085 if neck else 0.0115
-    sk.add(ellipsoid((0, spine_y(z), z), (r, r, r * 0.62), 12, 6))
-    z += 0.0175 if neck else 0.0225
-sk.add(tube([(0, spine_y(zz), zz) for zz in (0.94, 1.01, 1.10, 1.20, 1.27, 1.335)], 0.0042, n=24))
+z = 0.955
+while z < 1.368:
+    if z > 1.250:
+        r, step = 0.0085, 0.0175      # neck
+    elif z > 1.065:
+        r, step = 0.0105, 0.0225      # behind the ribs
+    else:
+        r, step = 0.0140, 0.0260      # lumbar, clearly visible below the rib cage
+    sk.add(ellipsoid((0, spine_y(z), z), (r, r * 0.9, r * 0.66), 12, 6))
+    z += step
+sk.add(tube([(0, spine_y(zz), zz) for zz in (0.95, 1.01, 1.10, 1.20, 1.27, 1.368)], 0.0045, n=24))
 
 # rib cage
 RIBS = [  # z at spine, half-width, half-depth, sweep (fraction of pi)
-    (1.213, 0.044, 0.033, 0.93), (1.192, 0.055, 0.039, 0.93), (1.171, 0.061, 0.042, 0.93),
-    (1.150, 0.064, 0.043, 0.93), (1.129, 0.063, 0.042, 0.90), (1.108, 0.058, 0.039, 0.72),
-    (1.088, 0.050, 0.035, 0.58),
+    (1.236, 0.050, 0.034, 0.93), (1.211, 0.066, 0.039, 0.93), (1.186, 0.078, 0.042, 0.93),
+    (1.161, 0.084, 0.043, 0.93), (1.136, 0.084, 0.042, 0.91), (1.110, 0.074, 0.040, 0.80),
+    (1.084, 0.064, 0.036, 0.62),
 ]
 ribs = Geo()
 for zz, a, b, sweep in RIBS:
     yc = spine_y(zz) - b
     pts = []
-    for i in range(21):
-        t = sweep * pi * i / 20
-        pts.append((a * math.sin(t), yc + b * math.cos(t), zz - 0.024 * (1 - math.cos(t)) / 2))
-    rr = [0.0052 - 0.0012 * (i / 20) for i in range(21)]
+    for i in range(25):
+        t = sweep * pi * i / 24
+        pts.append((a * math.sin(t), yc + b * math.cos(t), zz - 0.028 * (1 - math.cos(t)) / 2))
+    rr = [0.0064 - 0.0014 * (i / 24) for i in range(25)]
     ribs.add(loft(pts, rr, seg=8, wdir=(0, 0, 1)))
 # clavicle, scapula
-ribs.add(tube([(0.010, -0.042, 1.224), (0.055, -0.040, 1.232), (0.108, -0.006, 1.228)], 0.0052, n=10))
-ribs.add(ellipsoid((0.058, 0.036, 1.172), (0.027, 0.006, 0.036), 14, 8, tilt_y=0.25))
+ribs.add(tube([(0.012, -0.034, 1.228), (0.058, -0.030, 1.232), (0.100, -0.004, 1.228)], 0.0055, n=10))
+ribs.add(ellipsoid((0.062, 0.036, 1.180), (0.028, 0.006, 0.038), 14, 8, tilt_y=0.25))
 sk.merge(ribs)
 sk.merge(ribs.mirrored())
-sk.add(loft([(0, -0.036, 1.222), (0, -0.046, 1.19), (0, -0.050, 1.15), (0, -0.047, 1.108)],
-            [(0.011, 0.005), (0.010, 0.005), (0.009, 0.005), (0.006, 0.004)], seg=10))
+sk.add(loft([(0, -0.044, 1.236), (0, -0.056, 1.20), (0, -0.060, 1.15), (0, -0.056, 1.108)],
+            [(0.012, 0.005), (0.011, 0.005), (0.010, 0.005), (0.007, 0.004)], seg=10))
 
-# pelvis
+# pelvis: two wide wings, sacrum, and the two rings underneath
 pel = Geo()
-pel.add(ellipsoid((0.050, 0.012, 0.905), (0.040, 0.015, 0.037), 20, 10, tilt_y=-0.35))
-pel.add(ellipsoid((0.026, 0.000, 0.856), (0.020, 0.011, 0.017), 14, 8, tilt_y=0.3))
+pel.add(ellipsoid((0.058, 0.012, 0.906), (0.046, 0.016, 0.040), 22, 12, tilt_y=-0.38))
+ring = [(0.030 + 0.020 * math.cos(a), 0.0, 0.846 + 0.016 * math.sin(a)) for a in [2 * pi * i / 20 for i in range(21)]]
+pel.add(loft(ring, [0.0062] * 21, seg=8, wdir=(0, 1, 0), cap=False))
+pel.add(tube([(0.004, 0.0, 0.852), (0.014, 0.0, 0.868), (0.030, 0.004, 0.882)], 0.0065, n=8))
 sk.merge(pel)
 sk.merge(pel.mirrored())
-sk.add(ellipsoid((0, 0.030, 0.905), (0.018, 0.012, 0.032), 14, 8))
+sk.add(ellipsoid((0, 0.030, 0.905), (0.020, 0.012, 0.034), 14, 8))
 
 limb = Geo()
 # arm
-SH, EL, WR = Vector((0.118, 0, 1.222)), Vector((0.236, 0, 0.990)), Vector((0.332, -0.010, 0.814))
-limb.add(sphere(SH, 0.0145))
-limb.add(bone(SH, EL, 0.0065, 0.0115))
-limb.add(sphere(EL, 0.0105))
-for dy in (-0.0065, 0.0065):
-    limb.add(bone(EL + Vector((0, dy, 0)), WR + Vector((0, dy * 0.9, 0)), 0.0036, 0.0058, seg=8))
-limb.add(ellipsoid(WR + ARM_DIR * 0.012, (0.008, 0.012, 0.008), 10, 6))
-for dy, ln in FINGERS:
-    a = WR + ARM_DIR * 0.02 + Vector((0, dy * 0.45, 0))
-    k = KNUCKLE + Vector((0, dy, 0))
-    d = (ARM_DIR + Vector((0, dy * 6.0, 0))).normalized()
-    limb.add(tube([a, k], [0.0030, 0.0030], seg=6))
-    limb.add(tube([k, k + d * (ln - 0.008)], [0.0030, 0.0022], seg=6))
+limb.add(sphere(SH, 0.0160))
+limb.add(bone(SH, EL, 0.0080, 0.0130))
+limb.add(sphere(EL, 0.0120))
+for o in (-0.0085, 0.0085):   # radius + ulna, side by side as seen from the front
+    limb.add(bone(EL + PERP * o, WR + PERP * o * 0.75, 0.0042, 0.0066, seg=8))
+limb.add(ellipsoid(WR + ARM_DIR * 0.010, (0.012, 0.008, 0.010), 10, 6))
+for o, ln, fan_a in FINGERS:
+    a = WR + ARM_DIR * 0.018 + PERP * o * 0.5
+    k = KNUCKLE + PERP * o
+    d = finger_dir(fan_a)
+    limb.add(tube([a, k], [0.0032, 0.0032], seg=6))
+    limb.add(tube([k, k + d * (ln - 0.010)], [0.0032, 0.0022], seg=6))
     limb.add(sphere(k, 0.0040, 8, 5))
     limb.add(sphere(k + d * ln * 0.45, 0.0033, 8, 5))
-limb.add(tube([WR + ARM_DIR * 0.012 + Vector((0, -0.008, 0)), THUMB_A + THUMB_D * 0.006,
-               THUMB_A + THUMB_D * 0.038], [0.0032, 0.0032, 0.0024], seg=6))
+limb.add(tube([WR + ARM_DIR * 0.008 - PERP * 0.008, THUMB_A + THUMB_D * 0.006, THUMB_A + THUMB_D * 0.030],
+              [0.0034, 0.0034, 0.0024], seg=6))
 limb.add(sphere(THUMB_A + THUMB_D * 0.006, 0.0040, 8, 5))
 # leg
-HIP, KN, AN = Vector((0.064, 0.006, 0.868)), Vector((0.045, -0.004, 0.490)), Vector((0.040, 0.006, 0.205))
-limb.add(sphere(HIP, 0.0155))
-limb.add(bone(HIP, KN + Vector((0, 0, 0.012)), 0.0088, 0.0150))
-limb.add(sphere(KN + Vector((0, -0.016, 0.0)), 0.0105))  # knee cap
-limb.add(bone(KN + Vector((-0.003, 0, -0.012)), AN + Vector((-0.003, 0, 0)), 0.0066, 0.0115))
-limb.add(bone(KN + Vector((0.013, 0.006, -0.020)), AN + Vector((0.009, 0.004, 0.004)), 0.0034, 0.0052, seg=8))
-limb.add(ellipsoid((0.040, 0.004, 0.170), (0.012, 0.014, 0.017), 12, 8))
-for dx in (-0.014, -0.007, 0.0, 0.007, 0.014):
-    a = Vector((0.040 + dx * 0.45, -0.006, 0.146))
-    m_ = Vector((0.040 + dx * 0.85, -0.026, 0.070))
-    b = Vector((0.040 + dx, -0.042, 0.018))
-    limb.add(tube([a, m_], [0.0034, 0.0030], seg=6))
-    limb.add(tube([m_, b], [0.0030, 0.0022], seg=6))
-    limb.add(sphere(m_, 0.0038, 8, 5))
+HIP, KN, AN = Vector((0.080, 0.006, 0.868)), Vector((0.037, -0.004, 0.552)), Vector((0.027, 0.006, 0.172))
+limb.add(sphere(HIP, 0.0190))
+limb.add(bone(HIP, KN + Vector((0.001, 0, 0.014)), 0.0108, 0.0175))
+limb.add(sphere(KN + Vector((0, -0.017, 0.0)), 0.0135))  # knee cap
+limb.add(bone(KN + Vector((-0.002, 0, -0.016)), AN + Vector((-0.002, 0, 0)), 0.0090, 0.0140))
+limb.add(bone(KN + Vector((0.019, 0.010, -0.030)), AN + Vector((0.012, 0.004, 0.012)), 0.0040, 0.0060, seg=8))
+limb.add(ellipsoid((0.027, 0.002, 0.136), (0.014, 0.015, 0.020), 12, 8))
+for dx in (-0.016, -0.008, 0.0, 0.008, 0.016):
+    a = Vector((0.027 + dx * 0.40, -0.006, 0.114))
+    m_ = Vector((0.027 + dx * 0.85, -0.022, 0.060))
+    b = Vector((0.027 + dx, -0.034, 0.016))
+    limb.add(tube([a, m_], [0.0036, 0.0031], seg=6))
+    limb.add(tube([m_, b], [0.0031, 0.0023], seg=6))
+    limb.add(sphere(m_, 0.0040, 8, 5))
 sk.merge(limb)
 sk.merge(limb.mirrored())
 SKEL = sk.to_obj("Skeleton", [M_BONE], coll)
 
 orb = Geo()
-orb.add(sphere((0, -0.046, 1.168), 0.019, 24, 14))
+orb.add(sphere((0, -0.040, 1.172), 0.034, 32, 20))
 ORB = orb.to_obj("HeartOrb", [M_ORB], coll)
 
 # --------------------------------------------------------------------------
-# HAIR: scalp cap + dark core mass + wavy flat locks ending in curls
+# HAIR: scalp cap with centre parting + core mass + wide wavy ribbons
 # --------------------------------------------------------------------------
-cap = Geo()
-cv, cf = ellipsoid((0, 0.008, 1.470), (0.106, 0.120, 0.128), 40, 24)
-keep = []
-for f in cf:
-    c = sum((Vector(cv[i]) for i in f), Vector()) / len(f)
-    hairline = 1.540 - 0.75 * abs(c.x)        # centre parting, curtain shape
-    if c.y < -0.020 and c.z < hairline:
-        continue
-    keep.append(f)
-cap.add((cv, keep), 1)
+CAP_C, CAP_R = Vector((0, -0.012, 1.493)), (0.111, 0.123, 0.124)
 
-core_rings = [  # z, rx, ry (front edge stays behind the back)
-    (1.42, 0.085, 0.060, 0.035), (1.32, 0.150, 0.090, 0.045), (1.20, 0.215, 0.130, 0.070),
-    (1.08, 0.260, 0.160, 0.072), (0.96, 0.270, 0.170, 0.072), (0.86, 0.220, 0.140, 0.080),
-    (0.80, 0.120, 0.080, 0.100),
+
+def hairline(x):
+    """Height of the hairline at |x| on the forehead (curtain from the centre parting)."""
+    return 1.566 - 0.122 * (abs(x) / 0.095) ** 1.5
+
+
+def cap_pt(th, z_, lift=0.003):
+    s = math.sqrt(max(0.0, 1 - ((z_ - CAP_C.z) / CAP_R[2]) ** 2))
+    return Vector(((CAP_R[0] + lift) * s * math.sin(th), CAP_C.y + (CAP_R[1] + lift) * s * math.cos(th), z_))
+
+
+def cap_front(x, z_, lift=0.004):
+    k = max(0.0, 1 - (x / (CAP_R[0] + lift)) ** 2 - ((z_ - CAP_C.z) / (CAP_R[2] + lift)) ** 2)
+    return Vector((x, CAP_C.y - (CAP_R[1] + lift) * math.sqrt(k), z_))
+
+
+cap = Geo()
+
+
+def cap_point(th, e):
+    return Vector((CAP_R[0] * math.cos(e) * math.sin(th), CAP_C.y + CAP_R[1] * math.cos(e) * math.cos(th),
+                   CAP_C.z + CAP_R[2] * math.sin(e)))
+
+
+def in_face(pt):
+    return pt.y < -0.030 and pt.z < hairline(pt.x)
+
+
+NTH, NROW = 120, 30
+cv, cf, cuv = [cap_point(0, pi / 2)], [], []
+CAP_U = 8.0
+for j in range(NTH):
+    th = 2 * pi * j / NTH
+    lo, hi = deg(-23 - 37 * max(0.0, math.cos(th))), deg(89)   # sides stop at the ears, back goes to the nape
+    if any(in_face(cap_point(th, lerp(hi, lo, k / 60))) for k in range(61)):
+        for _ in range(30):          # elevation where this column meets the hairline
+            mid = (lo + hi) / 2
+            if any(in_face(cap_point(th, lerp(hi, mid, k / 30))) for k in range(31)):
+                lo = mid
+            else:
+                hi = mid
+        e_min = hi
+    else:
+        e_min = lo
+    for i in range(1, NROW + 1):
+        cv.append(cap_point(th, lerp(pi / 2, e_min, i / NROW)))
+for j in range(NTH):
+    j2 = (j + 1) % NTH
+    u0, u1 = CAP_U * j / NTH, CAP_U * (j + 1) / NTH
+    cf.append((0, 1 + j * NROW, 1 + j2 * NROW))
+    cuv.append([((u0 + u1) / 2, 0.0), (u0, 1 / NROW), (u1, 1 / NROW)])
+    for i in range(NROW - 1):
+        cf.append((1 + j * NROW + i, 1 + j * NROW + i + 1, 1 + j2 * NROW + i + 1, 1 + j2 * NROW + i))
+        cuv.append([(u0, (i + 1) / NROW), (u0, (i + 2) / NROW), (u1, (i + 2) / NROW), (u1, (i + 1) / NROW)])
+cap.add((cv, cf), 1, cuv)
+core_rings = [  # z, rx, ry, front-edge y (stays behind the back)
+    (1.440, 0.085, 0.040, 0.082), (1.320, 0.150, 0.090, 0.048), (1.200, 0.200, 0.125, 0.070),
+    (1.080, 0.235, 0.150, 0.074), (0.970, 0.235, 0.150, 0.078), (0.880, 0.170, 0.110, 0.088),
+    (0.830, 0.080, 0.060, 0.100),
 ]
-cap.add(loft([(0, fy + ry, z) for z, rx, ry, fy in core_rings], [(rx, ry) for z, rx, ry, fy in core_rings], seg=36), 0)
+cap.add(loft([(0, fy + ry, z) for z, rx, ry, fy in core_rings], [(rx, ry) for z, rx, ry, fy in core_rings], seg=36), 1,
+        loft_fuv(len(core_rings), 36, u_scale=6.0))
 HAIR_BASE = cap.to_obj("Hair_Base", [M_HAIR_D, M_HAIR_M, M_HAIR_L], coll)
 
 locks = Geo()
 
 
-def make_lock(th_e, r_scale, z_tip, mat, curl=0.045, width=1.0, wave=1.0, y_shift=0.0):
-    th_r = max(-2.75, min(2.75, th_e * 1.80))
-    th_m = lerp(th_r, th_e, 0.55)
-    R5 = (0.330 + 0.075 * math.cos(th_e)) * r_scale
+def make_lock(th_e, r_scale, z_tip, mat, curl=0.045, width=1.0, wave=1.0, y_shift=0.0, head_pts=None, turns=None):
+    """A flat wavy ribbon: from the parting, over the scalp, down the back, ending in a curl."""
     cy = 0.10 + y_shift
-    frac = (1.60 - z_tip) / 0.85
-
-    def ring(R, th, z_, c=cy):
-        return Vector((R * math.sin(th), c + R * math.cos(th), z_))
-
-    P = [
-        Vector((0.014 * math.sin(th_r), 0.045 * math.cos(th_r) - 0.010, 1.594)),
-        Vector((0.110 * math.sin(th_r), 0.003 + 0.123 * math.cos(th_r), 1.500)),
-        Vector((0.145 * math.sin(th_m), 0.030 + 0.150 * math.cos(th_m), 1.360)),
-        ring(R5 * 0.62, th_e, lerp(1.36, z_tip, 0.32), cy - 0.02),
-        ring(R5 * 0.88, th_e, lerp(1.36, z_tip, 0.68)),
-        ring(R5, th_e, z_tip),
-    ]
-    n = 44
-    pts = catmull(P, n)
-    tang = Vector((math.cos(th_e), -math.sin(th_e), 0))
+    custom_head = head_pts is not None
+    R5 = (0.330 + 0.075 * math.cos(th_e)) * r_scale
     radial = Vector((math.sin(th_e), math.cos(th_e), 0))
+    tang = Vector((math.cos(th_e), -math.sin(th_e), 0))
+    if head_pts is None:
+        th_r = max(-deg(92), min(deg(92), th_e * 1.1))
+        y_root = lerp(0.050, -0.060, abs(th_r) / deg(92))
+        z_root = CAP_C.z + CAP_R[2] * math.sqrt(max(0.0, 1 - ((y_root - CAP_C.y) / CAP_R[1]) ** 2)) + 0.003
+        th_m = lerp(th_r, th_e, 0.6)
+        head_pts = [
+            Vector((0.006 * (1 if th_e >= 0 else -1), y_root, z_root)),
+            cap_pt(th_r, 1.575), cap_pt(th_r, 1.490),
+            Vector((0.168 * math.sin(th_m), 0.040 + 0.150 * math.cos(th_m), 1.370)),
+        ]
+    z0 = head_pts[-1].z
+
+    def ring(R, z_, c=cy):
+        return Vector((R * math.sin(th_e), c + R * math.cos(th_e), z_))
+
+    P = list(head_pts) + [ring(R5 * 0.64, lerp(z0, z_tip, 0.34), cy - 0.02), ring(R5 * 0.89, lerp(z0, z_tip, 0.69)),
+                          ring(R5, z_tip)]
+    n = 48
+    pts = catmull(P, n)
     ph1, ph2 = random.uniform(0, 2 * pi), random.uniform(0, 2 * pi)
-    cyc = random.uniform(1.6, 2.4) * frac
-    path, radii = [], []
+    cyc = random.uniform(2.2, 3.1) * (1.60 - z_tip) / 0.85
+    path, radii, wd = [], [], []
     for i, p in enumerate(pts):
         s = i / n
-        env = max(0.0, (s - 0.25) / 0.75) ** 0.8
-        p = p + tang * 0.030 * wave * env * math.sin(2 * pi * cyc * s + ph1)
-        p = p + radial * 0.018 * wave * env * math.sin(2 * pi * cyc * s * 0.8 + ph2)
+        env = max(0.0, (s - 0.30) / 0.70) ** 0.8
+        p = p + tang * 0.062 * wave * env * math.sin(2 * pi * cyc * s + ph1)
+        p = p + radial * 0.034 * wave * env * math.sin(2 * pi * cyc * s * 0.8 + ph2)
         path.append(p)
-        w = lerp(0.022, 0.058, min(1.0, s / 0.35)) * width
-        t = lerp(0.012, 0.022, min(1.0, s / 0.35))
+        g = min(1.0, max(0.0, (s - 0.20) / 0.30))
+        w = lerp(0.017, 0.052, g) * (lerp(1.0, width, g))
+        if custom_head:
+            w = lerp(0.020, 0.052 * width, min(1.0, max(0.0, (s - 0.45) / 0.25)))
+        t = lerp(0.007, 0.013, g)
         if s > 0.8:
-            w *= lerp(1.0, 0.8, (s - 0.8) / 0.2)
+            w *= lerp(1.0, 0.75, (s - 0.8) / 0.2)
         radii.append((w, t))
+    # width direction: lies in the hair surface (perpendicular to the outward normal)
+    for i, p in enumerate(path):
+        tdir = (path[min(i + 1, len(path) - 1)] - path[max(i - 1, 0)]).normalized()
+        a = min(1.0, max(0.0, (1.42 - p.z) / 0.15))
+        nrm = (p - HEAD_C).normalized().lerp(radial, a).normalized()
+        w = tdir.cross(nrm)
+        wd.append(w.normalized() if w.length > 1e-5 else tang.copy())
     if curl > 0:
         tip = path[-1]
         c = tip + radial * curl
-        turns, m = random.uniform(1.25, 1.6), 30
+        turns = turns or random.uniform(1.25, 1.6)
+        m = 30
         w0, t0 = radii[-1]
+        wl = wd[-1]
         for j in range(1, m + 1):
             q = j / m
             ph = pi + 2 * pi * turns * q
             r = curl * (1 - 0.74 * q)
             path.append(c + r * (math.cos(ph) * radial + math.sin(ph) * Vector((0, 0, 1))))
             radii.append((w0 * (1 - 0.72 * q), t0 * (1 - 0.6 * q)))
-    locks.add(loft(path, radii, seg=12, wdir=tang), mat)
+            wd.append(wl)
+    locks.add(loft(path, radii, seg=12, wdir=wd), mat, loft_fuv(len(path), 12))
 
 
-def deg(d):
-    return d * pi / 180
+def lock_set(count, spread, r_rng, z_rng, mat_fn, curl_rng, width, y_shift=0.0, jitter=3.0):
+    for i in range(count):
+        th = deg(lerp(-spread, spread, i / (count - 1)) + random.uniform(-jitter, jitter))
+        side_lock = abs(th) > deg(40)
+        make_lock(th, random.uniform(*r_rng), random.uniform(*z_rng), mat_fn(i),
+                  curl=random.uniform(*curl_rng) * (1.0 if side_lock else 0.55),
+                  turns=None if side_lock else random.uniform(0.55, 0.8), width=width, y_shift=y_shift)
 
 
-N_OUT = 19
-for i in range(N_OUT):                       # outer layer, long, big curls
-    th = deg(lerp(-88, 88, i / (N_OUT - 1)) + random.uniform(-3, 3))
-    make_lock(th, random.uniform(0.96, 1.05), random.uniform(0.76, 0.93), 1 if i % 3 else 0,
-              curl=random.uniform(0.038, 0.055))
-N_IN = 13
-for i in range(N_IN):                        # inner layer, darker
-    th = deg(lerp(-80, 80, i / (N_IN - 1)) + random.uniform(-4, 4))
-    make_lock(th, random.uniform(0.74, 0.84), random.uniform(0.82, 1.00), 0, curl=random.uniform(0.025, 0.04),
-              width=1.15)
-N_TOP = 11
-for i in range(N_TOP):                       # translucent lilac overlay, shorter
-    th = deg(lerp(-84, 84, i / (N_TOP - 1)) + random.uniform(-5, 5))
-    make_lock(th, random.uniform(1.02, 1.10), random.uniform(0.95, 1.15), 2, curl=random.uniform(0.03, 0.045),
-              width=1.25, y_shift=0.015)
+lock_set(15, 80, (0.72, 0.84), (0.84, 1.00), lambda i: 0, (0.025, 0.040), 1.2, jitter=4)          # inner, dark
+lock_set(21, 88, (0.95, 1.05), (0.76, 0.93), lambda i: 1 if i % 3 else 0, (0.038, 0.055), 1.05)   # main, long
+lock_set(9, 72, (0.93, 1.01), (0.86, 1.02), lambda i: 2, (0.030, 0.045), 1.0, y_shift=0.012, jitter=5)   # lilac
+for sgn in (-1, 1):   # the two curtain locks that follow the hairline and frame the face
+    hp = [cap_front(sgn * 0.008, 1.592), cap_front(sgn * 0.044, 1.568), cap_front(sgn * 0.078, 1.522),
+          cap_front(sgn * 0.100, 1.468), Vector((sgn * 0.116, -0.024, 1.415)), Vector((sgn * 0.128, 0.006, 1.350)),
+          Vector((sgn * 0.160, 0.045, 1.270))]
+    make_lock(sgn * deg(84), 0.98, 0.88, 1, curl=0.045, width=0.9, head_pts=hp)
 HAIR_LOCKS = locks.to_obj("Hair_Locks", [M_HAIR_D, M_HAIR_M, M_HAIR_L], coll)
 
 # --------------------------------------------------------------------------
-# FACE: closed eyes with lashes, smile, blush, cheek sparkle (projected on head)
+# FACE: closed eyes with lashes, brows, smile, blush, cheek diamond (projected on the head)
 # --------------------------------------------------------------------------
 bpy.context.view_layer.update()
 
@@ -541,30 +781,34 @@ def fan(cx, cz, outline, mat, off):
     face.add((verts, [(0, 1 + i, 1 + (i + 1) % n) for i in range(n)]), mat)
 
 
-EYE_Z, EYE_X, EYE_HW, EYE_SAG = 1.416, 0.044, 0.021, 0.0075
+EYE_Z, EYE_X, EYE_HW, EYE_SAG = 1.437, 0.058, 0.029, 0.0095
 for sgn in (-1, 1):
     arc = []
-    for i in range(17):
-        t = -1 + 2 * i / 16
+    for i in range(21):
+        t = -1 + 2 * i / 20
         arc.append((sgn * (EYE_X + EYE_HW * t), EYE_Z - EYE_SAG * (1 - t * t)))
-    strip(arc, [0.0036 * (1 - 0.55 * abs(-1 + 2 * i / 16) ** 2) for i in range(17)], 0)
-    for t, ang, ln in ((0.45, -70, 0.0065), (0.75, -45, 0.0080), (1.0, -20, 0.0090)):   # lashes, outer corner
+    strip(arc, [0.0042 * (1 - 0.6 * abs(-1 + 2 * i / 20) ** 2) for i in range(21)], 0)
+    # lashes hang from the lid, longer toward the outer corner
+    for t, ang, ln in ((-0.35, -100, 0.0050), (0.0, -92, 0.0060), (0.3, -80, 0.0070), (0.55, -66, 0.0082),
+                       (0.78, -50, 0.0095), (0.96, -30, 0.0105)):
         x0 = EYE_X + EYE_HW * t
         z0 = EYE_Z - EYE_SAG * (1 - t * t)
         dx, dz = math.cos(deg(ang)), math.sin(deg(ang))
         strip([(sgn * x0, z0), (sgn * (x0 + dx * ln * 0.5), z0 + dz * ln * 0.5),
-               (sgn * (x0 + dx * ln), z0 + dz * ln)], [0.0024, 0.0016, 0.0004], 0)
-    fan(sgn * 0.054, 1.378, [(sgn * 0.054 + 0.017 * math.cos(a * pi / 12), 1.378 + 0.011 * math.sin(a * pi / 12))
+               (sgn * (x0 + dx * ln), z0 + dz * ln)], [0.0026, 0.0017, 0.0004], 0)
+    brow = [(sgn * (0.056 + 0.021 * t), 1.497 + 0.004 * (1 - t * t) - 0.002 * t) for t in [-1 + 2 * i / 10 for i in range(11)]]
+    strip(brow, [0.0022 * (1 - 0.5 * abs(-1 + 2 * i / 10)) for i in range(11)], 4)
+    fan(sgn * 0.058, 1.404, [(sgn * 0.058 + 0.024 * math.cos(a * pi / 12), 1.404 + 0.015 * math.sin(a * pi / 12))
                              for a in range(24)], 2, 0.0010)
-smile = [(0.0125 * t, 1.357 - 0.0050 * (1 - t * t)) for t in [-1 + 2 * i / 12 for i in range(13)]]
-strip(smile, [0.0028 * (1 - 0.6 * abs(-1 + 2 * i / 12) ** 2) for i in range(13)], 1)
+smile = [(0.0165 * t, 1.388 - 0.0055 * (1 - t * t)) for t in [-1 + 2 * i / 14 for i in range(15)]]
+strip(smile, [0.0026 * (1 - 0.55 * abs(-1 + 2 * i / 14) ** 2) for i in range(15)], 1)
 star = []
-for i in range(8):
+for i in range(8):   # tall diamond with slightly pinched sides
     a = pi / 2 + i * pi / 4
-    r = (0.0105 if i % 4 == 0 else 0.0068) if i % 2 == 0 else 0.0022
-    star.append((0.063 + r * math.cos(a), 1.396 + r * math.sin(a)))
-fan(0.063, 1.396, star, 3, 0.0022)
-FACE = face.to_obj("Face_Features", [M_LASH, M_LIP, M_BLUSH, M_SPARK], coll, smooth=False, fix_normals=False)
+    r = (0.0150 if i % 4 == 0 else 0.0090) if i % 2 == 0 else 0.0052
+    star.append((0.064 + r * math.cos(a), 1.401 + r * math.sin(a)))
+fan(0.064, 1.401, star, 3, 0.0024)
+FACE = face.to_obj("Face_Features", [M_LASH, M_LIP, M_BLUSH, M_SPARK, M_BROW], coll, smooth=False, fix_normals=False)
 
 # --------------------------------------------------------------------------
 # world, cameras, render settings
@@ -580,8 +824,13 @@ if bg is None:
     bg = world.node_tree.nodes.new("ShaderNodeBackground")
     wo = world.node_tree.nodes.new("ShaderNodeOutputWorld")
     world.node_tree.links.new(bg.outputs[0], wo.inputs[0])
-bg.inputs[0].default_value = (0.93, 0.85, 0.94, 1.0)
-bg.inputs[1].default_value = 0.9
+bg.inputs[0].default_value = (*lin((0.93, 0.86, 0.94)), 1.0)
+lp = world.node_tree.nodes.new("ShaderNodeLightPath")
+mrw = world.node_tree.nodes.new("ShaderNodeMapRange")
+mrw.inputs["To Min"].default_value = 0.50      # strength as a light
+mrw.inputs["To Max"].default_value = 1.00      # strength seen by the camera
+world.node_tree.links.new(lp.outputs["Is Camera Ray"], mrw.inputs["Value"])
+world.node_tree.links.new(mrw.outputs["Result"], bg.inputs[1])
 scene.world = world
 
 
@@ -601,7 +850,12 @@ CAMS = {
     "side": add_cam("Cam_Side", (6, 0.17, 0.80), pi / 2),
     "back": add_cam("Cam_Back", (0, 6, 0.80), pi),
     "three_quarter": add_cam("Cam_3Q", (-3.6, -4.8, 0.80), -0.6435),
+    "face": add_cam("Cam_Face", (0, -6, 1.44), 0),
 }
+CAMS["face"].data.ortho_scale = 0.62
+for c in ("front", "side", "back", "three_quarter"):
+    CAMS[c].data.ortho_scale = 1.80
+    CAMS[c].location.z = 0.82
 scene.camera = CAMS["front"]
 scene.render.engine = "CYCLES"
 scene.cycles.device = "CPU"
@@ -620,6 +874,23 @@ try:
 except Exception:
     pass
 scene.render.image_settings.file_format = "PNG"
+
+try:
+    tree = bpy.data.node_groups.new("Glow", "CompositorNodeTree")
+    tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    rl = tree.nodes.new("CompositorNodeRLayers")
+    gl = tree.nodes.new("CompositorNodeGlare")
+    go = tree.nodes.new("NodeGroupOutput")
+    gl.inputs["Type"].default_value = "Bloom"
+    gl.inputs["Threshold"].default_value = 0.85
+    gl.inputs["Strength"].default_value = 0.30
+    gl.inputs["Size"].default_value = 0.35
+    tree.links.new(rl.outputs["Image"], gl.inputs["Image"])
+    tree.links.new(gl.outputs[0], go.inputs[0])
+    scene.compositing_node_group = tree
+    scene.render.compositor_device = "CPU"
+except Exception as e:  # noqa
+    print("glow setup skipped:", e)
 
 bpy.ops.wm.save_as_mainfile(filepath=OUT_BLEND)
 print("saved", OUT_BLEND)
