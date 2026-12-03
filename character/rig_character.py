@@ -53,8 +53,8 @@ FINGERS = [("Index", -0.0170, 0.042, -11), ("Middle", -0.0057, 0.048, -3.5), ("R
            ("Pinky", 0.0170, 0.034, 12)]
 THUMB_A = WR + ARM_DIR * 0.014 - PERP * 0.016
 THUMB_D = (ARM_DIR * 0.74 - PERP * 0.67).normalized()
-HIP, KN, AN = V((0.080, 0.006, 0.868)), V((0.037, -0.004, 0.552)), V((0.027, 0.006, 0.172))
-BALL, TOE = V((0.027, -0.024, 0.060)), V((0.027, -0.038, 0.004))
+HIP, KN, AN = V((0.080, 0.006, 0.868)), V((0.046, -0.004, 0.552)), V((0.036, 0.006, 0.172))
+BALL, TOE = V((0.036, -0.024, 0.060)), V((0.036, -0.038, 0.004))
 
 
 def finger_dir(a):
@@ -151,6 +151,126 @@ bpy.ops.object.mode_set(mode="OBJECT")
 DEFORM = [n for n, b in B.items() if b[3]]
 BODY_BONES = [n for n in DEFORM if not n.startswith("Hair")]
 print("bones:", len(B))
+
+# --------------------------------------------------------------------------
+# IK controls for hands and feet
+#   IK_Hand.L/R, IK_Foot.L/R  : move/rotate the hand or foot, the arm or leg follows
+#   Pole_Elbow.L/R, Pole_Knee.L/R : which way the elbow / knee points
+#   custom property "ik_fk" on each IK_Hand / IK_Foot: 1 = IK, 0 = FK (rotate the bones by hand)
+# --------------------------------------------------------------------------
+CTRL = {}   # name -> (head, tail, parent)
+for sd, sx in ((".L", 1), (".R", -1)):
+    M = V((sx, 1, 1))
+    hand_dir = (KNUCKLE - WR).normalized()
+    CTRL["IK_Hand" + sd] = (WR * M, (WR + hand_dir * 0.07) * M, "Root")
+    CTRL["Pole_Elbow" + sd] = ((EL + V((0, 0.32, 0))) * M, (EL + V((0, 0.36, 0))) * M, "Root")
+    foot_dir = (BALL - AN).normalized()   # same direction and roll as the Foot bone: rest pose stays put
+    CTRL["IK_Foot" + sd] = (AN * M, (AN + foot_dir * 0.07) * M, "Root")
+    CTRL["Pole_Knee" + sd] = ((KN + V((0, -0.40, 0))) * M, (KN + V((0, -0.44, 0))) * M, "Root")
+
+bpy.ops.object.mode_set(mode="EDIT")
+eb = arm_data.edit_bones
+for name, (h, t, par) in CTRL.items():
+    e = eb.new(name)
+    e.head, e.tail = h, t
+    e.use_deform = False
+    e.parent = eb[par]
+    e.align_roll(V((0, 0, 1)) if name.startswith("Pole") else V((0, -1, 0)))
+bpy.ops.object.mode_set(mode="OBJECT")
+
+# control shapes (only for the viewport; the widget objects are not part of the scene)
+wcoll = bpy.data.collections.new("RigWidgets")
+
+
+def widget(name, verts, edges):
+    me_ = bpy.data.meshes.new(name)
+    me_.from_pydata(verts, edges, [])
+    ob = bpy.data.objects.new(name, me_)
+    wcoll.objects.link(ob)
+    return ob
+
+
+ring = [(math.cos(2 * pi * i / 32), 0.0, math.sin(2 * pi * i / 32)) for i in range(32)]
+W_RING = widget("WGT_Ring", ring, [(i, (i + 1) % 32) for i in range(32)])
+sq = [(-1, 0, -1), (1, 0, -1), (1, 0, 1), (-1, 0, 1), (-1, 1.6, -1), (1, 1.6, -1), (1, 1.6, 1), (-1, 1.6, 1)]
+W_BOX = widget("WGT_FootBox", [(x * 0.6, y, z * 0.35) for x, y, z in sq],
+               [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)])
+oct_v = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+W_DIAMOND = widget("WGT_Diamond", oct_v, [(a, b) for a in range(6) for b in range(a + 1, 6) if a // 2 != b // 2])
+
+pb = ARM.pose.bones
+for name in CTRL:
+    p = pb[name]
+    if name.startswith("IK_Hand"):
+        p.custom_shape, p.custom_shape_scale_xyz = W_RING, (0.9, 0.9, 0.9)
+    elif name.startswith("IK_Foot"):
+        p.custom_shape, p.custom_shape_scale_xyz = W_BOX, (0.9, 0.9, 0.9)
+    else:
+        p.custom_shape, p.custom_shape_scale_xyz = W_DIAMOND, (0.35, 0.35, 0.35)
+    if name.startswith("IK_"):
+        p["ik_fk"] = 1.0
+        ui = p.id_properties_ui("ik_fk")
+        ui.update(min=0.0, max=1.0, soft_min=0.0, soft_max=1.0, description="1 = IK, 0 = FK")
+
+
+def ik_driver(con, ctrl):
+    fc = con.driver_add("influence")
+    drv = fc.driver
+    drv.type = "AVERAGE"
+    var = drv.variables.new()
+    var.name = "ik"
+    var.type = "SINGLE_PROP"
+    var.targets[0].id = ARM
+    var.targets[0].data_path = 'pose.bones["%s"]["ik_fk"]' % ctrl
+
+
+LIMBS = []   # (ik bone, upper bone, end bone, controller, pole)
+for sd in (".L", ".R"):
+    LIMBS.append(("ForeArm" + sd, "UpperArm" + sd, "Hand" + sd, "IK_Hand" + sd, "Pole_Elbow" + sd))
+    LIMBS.append(("Shin" + sd, "Thigh" + sd, "Foot" + sd, "IK_Foot" + sd, "Pole_Knee" + sd))
+for lower, upper, end, ctrl, pole in LIMBS:
+    ik = pb[lower].constraints.new("IK")
+    ik.name = "IK"
+    ik.target, ik.subtarget = ARM, ctrl
+    ik.pole_target, ik.pole_subtarget = ARM, pole
+    ik.chain_count = 2
+    ik.use_tail = True
+    ik_driver(ik, ctrl)
+    cr = pb[end].constraints.new("COPY_ROTATION")
+    cr.name = "IK Rotation"
+    cr.target, cr.subtarget = ARM, ctrl
+    cr.target_space = cr.owner_space = "WORLD"
+    ik_driver(cr, ctrl)
+
+# pole angle: pick the angle that leaves the rest pose untouched
+bpy.context.view_layer.update()
+
+
+def rest_error(upper, lower, end=None):
+    err = 0.0
+    for n in (upper, lower) + ((end,) if end else ()):
+        m, r = pb[n].matrix.to_3x3(), arm_data.bones[n].matrix_local.to_3x3()
+        err += sum(abs(m[i][j] - r[i][j]) for i in range(3) for j in range(3))
+    return err
+
+
+for lower, upper, end, ctrl, pole in LIMBS:
+    ik = pb[lower].constraints["IK"]
+    best = (1e9, 0.0)
+    for step, span in ((10.0, 180.0), (1.0, 10.0), (0.1, 1.0)):
+        centre = best[1]
+        a = centre - span
+        while a <= centre + span + 1e-6:
+            ik.pole_angle = deg(a)
+            bpy.context.view_layer.update()
+            e = rest_error(upper, lower)
+            if e < best[0]:
+                best = (e, a)
+            a += step
+    ik.pole_angle = deg(best[1])
+    print("pole angle %-10s %7.1f deg  rest error %.4f (with %s: %.4f)" % (
+        lower, best[1], best[0], end, rest_error(upper, lower, end)))
+bpy.context.view_layer.update()
 
 
 def seg_dist(p, a, b):
@@ -399,8 +519,10 @@ print("hair ribbons:", len(lock_isl))
 # bone collections (for animators) and an idle "floating" loop
 # --------------------------------------------------------------------------
 cols = {}
-for cname in ("Body", "Fingers", "Hair"):
+for cname in ("IK Controls", "Body", "Fingers", "Hair"):
     cols[cname] = arm_data.collections.new(cname)
+for n in CTRL:
+    cols["IK Controls"].assign(arm_data.bones[n])
 for n in B:
     if n.startswith("Hair"):
         cols["Hair"].assign(arm_data.bones[n])
@@ -409,7 +531,6 @@ for n in B:
     else:
         cols["Body"].assign(arm_data.bones[n])
 
-pb = ARM.pose.bones
 for p in pb:
     p.rotation_mode = "XYZ"
 
@@ -441,12 +562,9 @@ for f in (1, 25, 49, 73, 97):
     key("Root", f, loc=(0, 0, 0.018 * s))   # Root lies along +Y with roll 0, so its local Z is world Z: bob
     key("Head", f, rot=(3 + 2 * s, 0, 4 * c))
     key("Spine1", f, rot=(1.5 * s, 0, 0))
-    for sd, sg in ((".L", 1), (".R", -1)):
-        key("UpperArm" + sd, f, rot=(0, 0, sg * (4 + 3 * s)))
-        key("ForeArm" + sd, f, rot=(6 + 3 * c, 0, 0))
-        key("Hand" + sd, f, rot=(8 + 4 * s, 0, 0))
-        key("Thigh" + sd, f, rot=(2 * s * sg, 0, 0))
-        key("Shin" + sd, f, rot=(3 + 3 * c, 0, 0))
+    for sd, sg in ((".L", 1), (".R", -1)):      # arms and legs are driven through the IK controls
+        key("IK_Hand" + sd, f, loc=(0.010 * s * sg, 0.006 * c, -0.012 * c), rot=(8 + 4 * s, 0, 0))
+        key("IK_Foot" + sd, f, loc=(0, 0.004 * s * sg, 0.008 * c), rot=(3 * s * sg, 0, 0))
     for i, chain in enumerate(HAIR_CHAINS):
         for k, n in enumerate(chain):
             phase = ph - 0.6 * k - 0.35 * i
@@ -466,14 +584,26 @@ ARM.animation_data.action = None
 reset_pose()
 TEST = {
     "Head": (8, 0, 15), "Neck": (4, 0, 0), "Spine1": (6, 0, -6), "Chest": (4, 0, 0),
-    "UpperArm.L": (0, 0, 40), "ForeArm.L": (35, 0, 0), "Hand.L": (25, 0, 0),
-    "UpperArm.R": (0, 0, -15), "ForeArm.R": (15, 0, 0),
-    "Thigh.L": (-30, 0, 0), "Shin.L": (60, 0, 0), "Foot.L": (10, 0, 0),
+    "IK_Hand.L": (30, 0, 0),
     "Index1.L": (35, 0, 0), "Middle1.L": (40, 0, 0), "Ring1.L": (45, 0, 0), "Pinky1.L": (50, 0, 0),
     "Index2.L": (40, 0, 0), "Middle2.L": (40, 0, 0), "Ring2.L": (40, 0, 0), "Pinky2.L": (40, 0, 0),
 }
 for n, r in TEST.items():
     pb[n].rotation_euler = [deg(a) for a in r]
+
+
+def move_to(name, world_pos):
+    """Place a control at a position given in armature space (the rig sits at the origin)."""
+    m = pb[name].matrix.copy()
+    m.translation = world_pos
+    pb[name].matrix = m
+    bpy.context.view_layer.update()
+
+
+move_to("IK_Hand.L", V((0.26, -0.20, 1.18)))     # left hand raised in front of the chest
+move_to("IK_Hand.R", V((-0.40, -0.04, 0.98)))    # right hand out to the side
+move_to("IK_Foot.L", V((0.05, 0.16, 0.40)))      # left foot lifted behind: knee bends forward
+move_to("Pole_Knee.L", V((0.10, -0.45, 0.60)))   # and turns slightly outward
 for i, chain in enumerate(HAIR_CHAINS):
     for k, n in enumerate(chain):
         pb[n].rotation_euler = (deg(-7), 0, deg(5 * math.sin(i)))
@@ -502,7 +632,7 @@ try:
         M_BODY.node_tree.links.remove(l)
     bsdf.inputs["Alpha"].default_value = 0.5
     bpy.ops.export_scene.gltf(filepath=OUT_GLB, export_format="GLB", export_cameras=False, export_skins=True,
-                              export_animations=True)
+                              export_animations=True, export_def_bones=True, export_force_sampling=True)
     print("exported", OUT_GLB)
 except Exception as e:  # noqa
     print("glb export failed:", e)
