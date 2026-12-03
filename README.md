@@ -12,13 +12,24 @@
 
 | 路径 | 内容 |
 |---|---|
-| `character/spirit_girl_rigged.blend` | **绑定好的 Blender 文件**：骨架、蒙皮、IK 控制器、待机动画 |
-| `character/spirit_girl_rigged.glb` | 绑定版 glTF，带骨骼和动画，可导入 Unity / Unreal / Godot / three.js |
+| `character/spirit_girl_rigged.blend` | **绑定好的 Blender 文件**：骨架、蒙皮、IK 控制器、待机动画（Blender 4.2 及以上能打开） |
+| `character/spirit_girl_rigged.fbx` | 绑定版 FBX，带骨骼和动画，可导入 Maya / 3ds Max / Unity / Unreal（材质只保留基础颜色） |
+| `character/spirit_girl_rigged.glb` | 绑定版 glTF，带骨骼和动画，可导入 Unity / Unreal / Godot / three.js，Windows 自带的 3D 查看器也能直接打开 |
 | `character/spirit_girl.blend` / `.glb` | 未绑定的静态模型 |
 | `character/build_character.py` | 建模脚本：生成身体、骨骼、头发、脸、材质、相机，并渲染预览图 |
 | `character/rig_character.py` | 绑定脚本：骨架、权重、IK 控制器、动画、测试姿势渲染 |
 | `character/ref/` | 设计参考图（AI 生成的三视图；`spirit_turnaround_v1.png` 是最终采用的版本） |
 | `character/renders/` | 渲染图：正 / 侧 / 背 / 四分之三视角、脸部特写、绑定测试姿势 |
+
+## 打不开文件？
+
+| 情况 | 解决办法 |
+|---|---|
+| Blender 提示文件无法读取或版本不对 | `.blend` 需要 **Blender 4.2 或更新版本**，在 [blender.org](https://www.blender.org/download/) 下载 4.2 LTS 或最新版 |
+| 没装 Blender | 用 `.glb`：Windows 直接双击用"3D 查看器"打开；Mac 可拖进 [gltf-viewer.donmccurdy.com](https://gltf-viewer.donmccurdy.com/) |
+| 用 Maya / 3ds Max / C4D | 导入 `.fbx` |
+| GitHub 网页上点开 `.blend` / `.glb` / `.fbx` 只显示"View raw" | GitHub 不能在网页里预览这些格式，点 **Download raw file**（下载按钮）存到本地再打开 |
+| 下载下来的文件很小、打不开 | 不要右键"另存为"网页链接；在文件页点下载按钮，或者用 **Code → Download ZIP** 下载整个仓库 |
 
 ## 模型结构
 
@@ -60,10 +71,10 @@
 
 ## 重新生成
 
-需要 Blender 5.x，或者 PyPI 上的 `bpy` 模块（Python 3.13）：
+需要 Blender 4.2 或更新版本，或者 PyPI 上的 `bpy` 模块。仓库里的文件是用 `bpy` 4.2 LTS（Python 3.11）生成的，这样旧一些的 Blender 也能打开；用更新的 `bpy`（例如 5.3 / Python 3.13）也能跑，只是生成的 `.blend` 只有同版本或更新的 Blender 才能打开。
 
 ```bash
-pip install bpy==5.3.0
+pip install "bpy==4.2.*"
 ```
 
 ```bash
@@ -101,4 +112,5 @@ blender -b -P build_character.py
   - 身体换成均匀透明（Blender 里那种按视角变化的透明度带不过去）；
   - IK 效果会烘焙进动画，控制器本身不导出。
 - 待机动画和 GLB 导入效果尚未做渲染或导入检查。
-- 渲染用的是 Cycles CPU，带少量降噪；Bloom 光晕在合成器里完成。
+- 渲染用的是 Cycles CPU，带少量降噪；Bloom 光晕在合成器里完成。`renders/` 里的图是用 Blender 5.3 渲染的，用 4.2 打开文件渲染，光晕强度会略有差别。
+- FBX 不带程序化材质（玻璃透明、发丝纹理、发光），导入后需要在目标软件里重新调材质。

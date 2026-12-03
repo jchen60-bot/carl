@@ -621,7 +621,7 @@ ARM.animation_data.action = act
 scene.frame_set(1)
 scene.camera = bpy.data.objects["Cam_Front"]
 
-bpy.ops.wm.save_as_mainfile(filepath=OUT_BLEND)
+bpy.ops.wm.save_as_mainfile(filepath=OUT_BLEND, compress=True)
 print("saved", OUT_BLEND)
 
 # glTF: constant alpha on the body (the facing-based alpha is Blender-only)
@@ -636,3 +636,12 @@ try:
     print("exported", OUT_GLB)
 except Exception as e:  # noqa
     print("glb export failed:", e)
+
+# FBX for Maya / 3ds Max / Unity / Unreal (materials come through as plain colours)
+try:
+    bpy.ops.export_scene.fbx(filepath=os.path.join(HERE, "spirit_girl_rigged.fbx"), object_types={"ARMATURE", "MESH"},
+                             add_leaf_bones=False, bake_anim=True, bake_anim_use_all_actions=False,
+                             armature_nodetype="NULL", use_armature_deform_only=True, path_mode="AUTO")
+    print("exported fbx")
+except Exception as e:  # noqa
+    print("fbx export failed:", e)

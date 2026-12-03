@@ -875,7 +875,31 @@ except Exception:
     pass
 scene.render.image_settings.file_format = "PNG"
 
+if bpy.app.version >= (5, 0, 0):
+    GLOW_OK = True
+else:   # Blender 4.x compositor: node tree lives on the scene, glare settings are node properties
+    GLOW_OK = False
+    try:
+        scene.use_nodes = True
+        nt_ = scene.node_tree
+        nt_.nodes.clear()
+        rl = nt_.nodes.new("CompositorNodeRLayers")
+        gl = nt_.nodes.new("CompositorNodeGlare")
+        co = nt_.nodes.new("CompositorNodeComposite")
+        try:
+            gl.glare_type = "BLOOM"
+        except Exception:
+            gl.glare_type = "FOG_GLOW"
+        gl.threshold = 1.0
+        gl.size = 6
+        gl.mix = -0.86
+        nt_.links.new(rl.outputs["Image"], gl.inputs["Image"])
+        nt_.links.new(gl.outputs[0], co.inputs[0])
+    except Exception as e:  # noqa
+        print("glow setup (4.x) skipped:", e)
 try:
+    if not GLOW_OK:
+        raise RuntimeError("using the Blender 4.x compositor setup")
     tree = bpy.data.node_groups.new("Glow", "CompositorNodeTree")
     tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
     rl = tree.nodes.new("CompositorNodeRLayers")
@@ -892,7 +916,7 @@ try:
 except Exception as e:  # noqa
     print("glow setup skipped:", e)
 
-bpy.ops.wm.save_as_mainfile(filepath=OUT_BLEND)
+bpy.ops.wm.save_as_mainfile(filepath=OUT_BLEND, compress=True)
 print("saved", OUT_BLEND)
 
 if DO_RENDER:
